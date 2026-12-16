@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -20,17 +21,48 @@ from .memory import MemoryStore, MemoryValidationError, OpenAICompatibleEmbedder
 from .prompting import OpenAICompatiblePlanner, PromptSQLService
 
 
+def _parse_ip(value: str):
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
+def _parse_trusted_proxies(spec: str | None) -> tuple:
+    """Parse a comma-separated list of addresses or CIDR blocks."""
+    if not spec:
+        return ()
+    networks = []
+    for chunk in spec.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(chunk, strict=False))
+        except ValueError as error:
+            raise ValueError(f"invalid trusted proxy entry: {chunk!r}") from error
+    return tuple(networks)
+
+
 class NovaHandler(BaseHTTPRequestHandler):
     engine: Engine
     prompt_service: PromptSQLService | None = None
     token: str | None = None
     max_body_bytes = 1_048_576
     requests_per_minute = 60
+    # Separate ceiling across every client. A per-client limit alone cannot stop one
+    # address from saturating the box, and behind a proxy it collapses into one bucket.
+    global_requests_per_minute: int | None = None
+    # Networks whose forwarded headers may be believed. Empty means never trust a
+    # header: the socket peer is the only identity, so a spoofed header cannot buy
+    # a client a fresh bucket.
+    trusted_proxies: tuple = ()
     audit_path: str | None = None
     memory_store: MemoryStore | None = None
     identity_store: IdentityStore | None = None
     _rate_lock = threading.Lock()
     _request_windows: dict[str, deque[float]] = defaultdict(deque)
+    _global_window: deque[float] = deque()
 
     def _request_id(self) -> str:
         supplied = self.headers.get("X-Request-ID", "")
@@ -97,16 +129,62 @@ class NovaHandler(BaseHTTPRequestHandler):
         identity = getattr(self, "_current_identity", None)
         return identity is not None and self.identity_store.allowed(identity, permission)
 
+    def _client_key(self) -> str:
+        """The identity the rate limiter counts against.
+
+        Behind a tunnel or reverse proxy every request arrives from the connector,
+        so the socket peer is the same for every user and a per-client limit becomes
+        a single global bucket. The forwarded headers are only believed when the
+        socket peer is itself a configured trusted proxy, so a client cannot spoof
+        its way into a fresh bucket from the open internet.
+        """
+        peer = self.client_address[0]
+        trusted = NovaHandler.trusted_proxies
+        if not trusted:
+            return peer
+        peer_ip = _parse_ip(peer)
+        if peer_ip is None or not any(peer_ip in network for network in trusted):
+            return peer
+        forwarded = self.headers.get("CF-Connecting-IP")
+        if forwarded:
+            candidate = _parse_ip(forwarded)
+            if candidate is not None:
+                return str(candidate)
+        chain = self.headers.get("X-Forwarded-For")
+        if chain:
+            # Right to left: the rightmost hop is the one the trusted proxy saw.
+            for hop in reversed([part.strip() for part in chain.split(",") if part.strip()]):
+                candidate = _parse_ip(hop)
+                if candidate is None:
+                    continue
+                if not any(candidate in network for network in trusted):
+                    return str(candidate)
+        return peer
+
     def _rate_allowed(self) -> bool:
         now = time.monotonic()
-        key = self.client_address[0]
+        key = self._client_key()
+        limit = NovaHandler.global_requests_per_minute
         with self._rate_lock:
+            if limit is not None:
+                while self._global_window and self._global_window[0] <= now - 60:
+                    self._global_window.popleft()
+                if len(self._global_window) >= limit:
+                    return False
             window = self._request_windows[key]
             while window and window[0] <= now - 60:
                 window.popleft()
             if len(window) >= self.requests_per_minute:
                 return False
+            # One bucket per distinct client: an unbounded map is itself a way to
+            # exhaust the process, so drop buckets that have gone quiet.
+            if len(self._request_windows) > 4096:
+                stale = [existing for existing, times in self._request_windows.items() if not times or times[-1] <= now - 60]
+                for existing in stale:
+                    del self._request_windows[existing]
             window.append(now)
+            if limit is not None:
+                self._global_window.append(now)
             return True
 
     def do_GET(self) -> None:
@@ -264,6 +342,8 @@ def serve(
     embedding_model: str = "bge-m3",
     memory_default_ttl: int = 7 * 24 * 60 * 60,
     auth_file: str | None = None,
+    trusted_proxies: str | None = None,
+    global_requests_per_minute: int | None = None,
 ) -> None:
     if requests_per_minute < 1:
         raise ValueError("requests_per_minute must be positive")
@@ -292,6 +372,11 @@ def serve(
     NovaHandler.token = token
     NovaHandler.max_body_bytes = max_body_bytes
     NovaHandler.requests_per_minute = requests_per_minute
+    if global_requests_per_minute is not None and global_requests_per_minute < 1:
+        raise ValueError("global_requests_per_minute must be positive")
+    NovaHandler.trusted_proxies = _parse_trusted_proxies(trusted_proxies)
+    NovaHandler.global_requests_per_minute = global_requests_per_minute
+    NovaHandler._global_window.clear()
     NovaHandler.audit_path = None if path == ":memory:" else str(Path(path) / "http-audit.jsonl")
     NovaHandler._request_windows.clear()
     server = ThreadingHTTPServer((host, port), NovaHandler)
@@ -330,8 +415,11 @@ def main() -> None:
     parser.add_argument("--embedding-model", default=os.environ.get("NOVADB_EMBEDDING_MODEL", "bge-m3"))
     parser.add_argument("--memory-default-ttl", type=int, default=int(os.environ.get("NOVADB_MEMORY_DEFAULT_TTL", 7 * 24 * 60 * 60)))
     parser.add_argument("--auth-file", default=os.environ.get("NOVADB_AUTH_FILE"), help="PBKDF2-backed identity file; replaces --token")
+    parser.add_argument("--trusted-proxies", default=os.environ.get("NOVADB_TRUSTED_PROXIES"), help="Comma-separated addresses or CIDRs whose CF-Connecting-IP / X-Forwarded-For headers are believed")
+    parser.add_argument("--global-requests-per-minute", type=int, default=os.environ.get("NOVADB_GLOBAL_REQUESTS_PER_MINUTE"), help="Ceiling across all clients per minute")
     args = parser.parse_args()
-    serve(args.path, args.host, args.port, args.token, args.max_body_bytes, args.requests_per_minute, args.llm_url, args.llm_token, args.llm_model, args.tls_cert, args.tls_key, args.embedding_url, args.embedding_token, args.embedding_model, args.memory_default_ttl, args.auth_file)
+    global_limit = int(args.global_requests_per_minute) if args.global_requests_per_minute not in (None, "") else None
+    serve(args.path, args.host, args.port, args.token, args.max_body_bytes, args.requests_per_minute, args.llm_url, args.llm_token, args.llm_model, args.tls_cert, args.tls_key, args.embedding_url, args.embedding_token, args.embedding_model, args.memory_default_ttl, args.auth_file, args.trusted_proxies, global_limit)
 
 
 if __name__ == "__main__":
