@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from .page_store import PageStore
+from .page_store import PAGE_SIZE, PageStore
 from .buffer_pool import PageBufferPool
 from .btree import BPlusTree
 from .backup import create_backup
@@ -1025,18 +1025,59 @@ class Engine:
         from .prepared import PreparedStatement
         return PreparedStatement(self, sql)
 
+    def _insert_many_records(self, table_name: str, rows: list[dict[str, Any]], version: int) -> list[dict[str, Any]]:
+        """Pack rows into records that each fit one storage page.
+
+        A record has to fit a single page payload, so putting a whole batch in one
+        record failed with "record exceeds page capacity" at roughly 300 rows on a
+        durable database. Each chunk carries its own increasing version because
+        recovery skips any record whose version is not newer than the loaded one.
+        """
+        budget = PAGE_SIZE // 2
+        records: list[dict[str, Any]] = []
+        chunk: list[dict[str, Any]] = []
+        size = 0
+        for row in rows:
+            row_size = len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 2
+            if chunk and size + row_size > budget:
+                version += 1
+                records.append({
+                    "txid": uuid.uuid4().hex,
+                    "version": version,
+                    "operations": [{"op": "insert_many", "table": table_name, "rows": chunk}],
+                    "ts": time.time(),
+                })
+                chunk, size = [], 0
+            chunk.append(row)
+            size += row_size
+        if chunk:
+            version += 1
+            records.append({
+                "txid": uuid.uuid4().hex,
+                "version": version,
+                "operations": [{"op": "insert_many", "table": table_name, "rows": chunk}],
+                "ts": time.time(),
+            })
+        return records
+
     def bulk_insert(self, table_name: str, column_names: list[str], values_groups: list[list[Any]]) -> dict[str, Any]:
-        """Atomically append a validated batch without cloning unrelated tables."""
+        """Append a validated batch without cloning unrelated tables."""
         with self._lock:
             if table_name not in self.tables:
                 raise NovaDBError(f"Table does not exist: {table_name}")
             table = self.tables[table_name]
             new_rows, pending_keys = _prepare_many_rows(table, column_names, values_groups)
             table.validate_vector_dimensions(new_rows)
-            operations = [{"op": "insert_many", "table": table_name, "rows": new_rows}]
-            record = {"txid": uuid.uuid4().hex, "version": self.version + 1, "operations": operations, "ts": time.time()}
             if not self.memory:
-                self._append_page_records(operations, record["version"])
+                # All records go through one append call, so the batch shares a
+                # single durability barrier even when it spans several pages.
+                records = self._insert_many_records(table_name, new_rows, self.version)
+                if records:
+                    assert self.page_store is not None
+                    self.page_store.append_records(records, sync=True)
+                self.version += len(records)
+            else:
+                self.version += 1
             table.rows.extend(new_rows)
             table.primary_keys = pending_keys
             if table.indexes:
@@ -1044,7 +1085,6 @@ class Engine:
                 # O(n log n) in table size (2.5 of 3.0 seconds across 10 inserts
                 # at 20,000 rows). Mark stale and rebuild once on the next lookup.
                 table._index_dirty = True
-            self.version += 1
             if not self.memory and self.version % 10 == 0:
                 self.checkpoint()
             return {"status": "inserted", "count": len(new_rows), "rows": new_rows}
