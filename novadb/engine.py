@@ -323,7 +323,11 @@ def _resolve_identifier(token: str, row: dict[str, Any]) -> Any:
 def compile_expr(expr: str):
     """Compile a safe expression once; the returned callable only reads a row."""
     expr = _strip_outer_parens(expr.strip())
-    arithmetic = re.match(r"^(.*?)\s*([+\-*/])\s*(.*?)$", expr)
+    # A quoted literal is a value, not an expression: without this guard any string
+    # containing - + * or / (a date, a title with a dash) is split as arithmetic and
+    # silently evaluates to NULL, which is what UPDATE used to do to timestamps.
+    quoted = re.fullmatch(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", expr)
+    arithmetic = None if quoted else re.match(r"^(.*?)\s*([+\-*/])\s*(.*?)$", expr)
     if arithmetic and not re.match(r"^[+-]?\d+(?:\.\d+)?$", expr):
         left_fn = compile_expr(arithmetic.group(1))
         right_fn = compile_expr(arithmetic.group(3))
@@ -362,6 +366,11 @@ def compile_expr(expr: str):
     literal = parse_value(expr)
     if expr == "*":
         return lambda row: 1
+    # NULL, TRUE and FALSE match the identifier pattern below, so they used to be read
+    # as column names: "SET col = NULL" wrote a sentinel object instead of None, which
+    # silently did nothing in memory and crashed the WAL write on disk.
+    if expr.upper() in {"NULL", "NONE", "TRUE", "FALSE"}:
+        return lambda row: literal
     identifier = re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", expr)
     if identifier:
         return lambda row: row[expr] if expr in row else (row.get(expr.split(".", 1)[1], _MISSING) if "." in expr else _MISSING)
@@ -751,7 +760,11 @@ class Transaction:
         table = self._table(table_name)
         rows = table.rows
         if where:
-            indexed_match = re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*(.+)", where.strip(), re.DOTALL)
+            # The index path only understands one equality predicate. With a compound
+            # predicate ("a = 'x' AND b = 'y'") the whole tail used to be read as the
+            # value of the first column, so the index returned no rows at all.
+            compound = len(_split_boolean(where, "AND")) > 1 or len(_split_boolean(where, "OR")) > 1
+            indexed_match = None if compound else re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*(.+)", where.strip(), re.DOTALL)
             indexed_rows = None
             if indexed_match:
                 indexed_rows = table.lookup_index(indexed_match.group(1), parse_value(indexed_match.group(2)))
